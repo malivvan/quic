@@ -2,10 +2,10 @@
 
 fork of [github.com/quic-go/quic-go](https://github.com/quic-go/quic-go) and [github.com/quic-go/webtransport-go](https://github.com/quic-go/webtransport-go) supporting fingerprinting and browser impersonation
 
-- `.` github.com/quic-go/quic-go v0.61.0 (with the fork's fingerprinting / browser-mimicry changes re-applied on top)
+- `.` github.com/quic-go/quic-go v0.67.0 (with the fork's fingerprinting / browser-mimicry changes re-applied on top)
 - `./qpack` github.com/quic-go/qpack v0.6.0
-- `./webtransport` github.com/quic-go/webtransport-go v0.12.0 (with the fork's fingerprinting / browser-mimicry changes re-applied on top)
-- `./webtransport/httpsfv` github.com/dunglas/httpsfv 4cd96cab33c4a28ca20f9a9a92d43ce85a9bf7ad
+- `./webtransport` github.com/quic-go/webtransport-go v0.14.0 (with the fork's fingerprinting / browser-mimicry changes re-applied on top)
+- `./webtransport/httpsfv` github.com/dunglas/httpsfv v1.1.2
 
  > changes from github.com/pagpeter/quic-go v0.0.0-20260120153640-0de4e3b8377b are ported
 
