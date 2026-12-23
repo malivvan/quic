@@ -5,11 +5,10 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"github.com/malivvan/tls"
 	"log"
 	"math/big"
 	"time"
-
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic/http3"
 )

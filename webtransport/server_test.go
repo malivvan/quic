@@ -3,15 +3,14 @@ package webtransport_test
 import (
 	"context"
 	"fmt"
+	"github.com/malivvan/http"
+	"github.com/malivvan/http/httptest"
+	"github.com/malivvan/tls"
 	"io"
 	"net"
 	"os"
 	"testing"
 	"time"
-
-	"github.com/malivvan/http"
-	"github.com/malivvan/http/httptest"
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic/webtransport"
 
@@ -156,6 +155,57 @@ func TestServerClosesConnectionForInvalidSessionID(t *testing.T) {
 	}
 }
 
+// openTruncatedStreams opens more streams than the peer allows (one of each type), resetting them
+// before the stream type, or closing them after it. This only works if the peer releases the stream credit.
+func openTruncatedStreams(t *testing.T, conn *quic.Conn) {
+	for i := range 3 {
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+		defer cancel()
+		str, err := conn.OpenStreamSync(ctx)
+		require.NoError(t, err)
+		uniStr, err := conn.OpenUniStreamSync(ctx)
+		require.NoError(t, err)
+		if i%2 == 0 {
+			str.CancelWrite(42)
+			uniStr.CancelWrite(42)
+			continue
+		}
+		str.Write(quicvarint.Append(nil, webTransportFrameType))
+		uniStr.Write(quicvarint.Append(nil, webTransportUniStreamType))
+		str.Close()
+		uniStr.Close()
+	}
+}
+
+func TestReleaseStreamCreditForTruncatedHeaders(t *testing.T) {
+	// one unidirectional stream is taken by the peer's control stream
+	conf := &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, RequireStreamCreditRelease: true, MaxIncomingStreams: 1, MaxIncomingUniStreams: 2}
+	ln, err := quic.ListenAddr("localhost:0", webtransport.TLSConf, conf)
+	require.NoError(t, err)
+	defer ln.Close()
+	clientConn, err := quic.DialAddr(
+		t.Context(),
+		fmt.Sprintf("localhost:%d", ln.Addr().(*net.UDPAddr).Port),
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		conf,
+	)
+	require.NoError(t, err)
+	defer clientConn.CloseWithError(0, "")
+	serverConn, err := ln.Accept(t.Context())
+	require.NoError(t, err)
+
+	s := webtransport.Server{H3: &http3.Server{}}
+	defer s.Close()
+	go s.ServeQUICConn(serverConn)
+	tr := &webtransport.Transport{}
+	defer tr.Close()
+	_, err = tr.NewClientConn(clientConn)
+	require.NoError(t, err)
+
+	openTruncatedStreams(t, clientConn)
+	openTruncatedStreams(t, serverConn)
+}
+
 func TestServerReorderedUpgradeRequest(t *testing.T) {
 	s := webtransport.Server{
 		H3: &http3.Server{TLSConfig: webtransport.TLSConf},
@@ -239,9 +289,7 @@ func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 		context.Background(),
 		fmt.Sprintf("localhost:%d", port),
 		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
-		// This package's ConnectionState only reports the peer's advertisement of these
-		// features (not the local config), so the client must enable both.
-		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+		&quic.Config{EnableDatagrams: true},
 	)
 	require.NoError(t, err)
 
@@ -310,9 +358,7 @@ func TestServerSettingsCheck(t *testing.T) {
 		context.Background(),
 		fmt.Sprintf("localhost:%d", port),
 		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
-		// This package's ConnectionState only reports the peer's advertisement of these
-		// features (not the local config), so the client must enable both.
-		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+		&quic.Config{EnableDatagrams: true},
 	)
 	require.NoError(t, err)
 	tr := &http3.Transport{EnableDatagrams: false}
@@ -373,6 +419,56 @@ func TestServerRejectsPooledSessionWithoutFlowControl(t *testing.T) {
 	require.ErrorAs(t, err, &streamErr)
 	require.True(t, streamErr.Remote)
 	require.Equal(t, quic.StreamErrorCode(http3.ErrCodeRequestRejected), streamErr.ErrorCode)
+}
+
+func TestServerUpgradeResponseWriteError(t *testing.T) {
+	s := webtransport.Server{H3: &http3.Server{TLSConfig: webtransport.TLSConf}}
+	defer s.Close()
+
+	errChan := make(chan error, 1)
+	s.H3.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // the client stopped reading the response
+		_, err := s.Upgrade(w, r)
+		errChan <- err
+	})
+
+	udpConn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	webtransport.ConfigureHTTP3Server(s.H3)
+	go s.Serve(udpConn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
+	defer cancel()
+	addr := fmt.Sprintf("localhost:%d", udpConn.LocalAddr().(*net.UDPAddr).Port)
+	cconn, err := quic.DialAddr(
+		ctx,
+		addr,
+		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
+		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+	)
+	require.NoError(t, err)
+	defer cconn.CloseWithError(0, "")
+
+	tr := &http3.Transport{EnableDatagrams: true}
+	str, err := tr.NewClientConn(cconn).OpenRequestStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, str.SendRequestHeader(webtransport.NewWebTransportRequest(t, "https://"+addr+"/webtransport")))
+	str.CancelRead(1337)
+
+	expected := &quic.StreamError{StreamID: str.StreamID(), ErrorCode: 1337, Remote: true}
+	select {
+	case err := <-errChan:
+		require.ErrorIs(t, err, expected)
+	case <-ctx.Done():
+		t.Fatal("timeout")
+	}
+	// the session is closed
+	require.NoError(t, str.SetWriteDeadline(time.Now().Add(scaleDuration(time.Second))))
+	for err == nil {
+		_, err = str.Write([]byte("foobar"))
+	}
+	require.ErrorIs(t, err, expected)
 }
 
 func TestImmediateClose(t *testing.T) {

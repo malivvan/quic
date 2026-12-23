@@ -3,9 +3,8 @@ package httpsfv
 import (
 	"bytes"
 	"fmt"
-	"log"
-
 	"github.com/malivvan/http"
+	"log"
 )
 
 func ExampleUnmarshalList() {

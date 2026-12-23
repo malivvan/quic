@@ -1,10 +1,9 @@
 package webtransport
 
 import (
+	"github.com/malivvan/http"
 	"net/url"
 	"testing"
-
-	"github.com/malivvan/http"
 
 	"github.com/malivvan/quic/webtransport/internal/testdata"
 	"github.com/stretchr/testify/require"

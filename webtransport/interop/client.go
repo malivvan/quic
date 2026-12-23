@@ -3,6 +3,8 @@ package interop
 import (
 	"context"
 	"fmt"
+	"github.com/malivvan/http"
+	"github.com/malivvan/tls"
 	"io"
 	"log"
 	"log/slog"
@@ -12,9 +14,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/malivvan/http"
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic"
 	"github.com/malivvan/quic/http3"

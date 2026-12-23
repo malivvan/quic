@@ -6,14 +6,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/malivvan/http"
+	"github.com/malivvan/tls"
 	"io"
 	"log"
 	"log/slog"
 	"os"
 	"strings"
-
-	"github.com/malivvan/http"
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic"
 	"github.com/malivvan/quic/http3"

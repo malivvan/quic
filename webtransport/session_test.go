@@ -5,15 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/malivvan/http"
+	"github.com/malivvan/tls"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/malivvan/http"
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic"
 	"github.com/malivvan/quic/http3"
@@ -32,6 +31,7 @@ func (s mockHTTP3Stream) SendDatagram([]byte) error                       { retu
 func (s mockHTTP3Stream) CancelRead(quic.StreamErrorCode)                 {}
 func (s mockHTTP3Stream) CancelWrite(quic.StreamErrorCode)                {}
 func (s mockHTTP3Stream) SetWriteDeadline(time.Time) error                { return nil }
+func (s mockHTTP3Stream) TryWriteAll([]byte) error                        { return nil }
 
 type quicHTTP3Stream struct{ *quic.Stream }
 
@@ -64,6 +64,7 @@ func newConnPair(t *testing.T, clientConn, serverConn net.PacketConn) (client, s
 			InitialConnectionReceiveWindow:   1 << 60,
 			EnableDatagrams:                  true,
 			EnableStreamResetPartialDelivery: true,
+			RequireStreamCreditRelease:       true,
 		},
 	)
 }
@@ -91,10 +92,10 @@ func newConnPairWithServerConfig(t *testing.T, clientConn, serverConn net.Packet
 		},
 	)
 	require.NoError(t, err)
-	assert.True(t, cl.ConnectionState().SupportsDatagrams)
-	assert.True(t, cl.ConnectionState().SupportsDatagrams)
-	assert.True(t, cl.ConnectionState().SupportsDatagrams)
-	assert.True(t, cl.ConnectionState().SupportsDatagrams)
+	assert.True(t, cl.ConnectionState().SupportsDatagrams.Local)
+	assert.True(t, cl.ConnectionState().SupportsDatagrams.Remote)
+	assert.True(t, cl.ConnectionState().SupportsStreamResetPartialDelivery.Local)
+	assert.True(t, cl.ConnectionState().SupportsStreamResetPartialDelivery.Remote)
 	t.Cleanup(func() { cl.CloseWithError(0, "") })
 
 	conn, err := ln.Accept(ctx)
@@ -102,14 +103,30 @@ func newConnPairWithServerConfig(t *testing.T, clientConn, serverConn net.Packet
 	t.Cleanup(func() { conn.CloseWithError(0, "") })
 	select {
 	case <-conn.HandshakeComplete():
-		assert.True(t, conn.ConnectionState().SupportsDatagrams)
-		assert.True(t, conn.ConnectionState().SupportsDatagrams)
-		assert.True(t, conn.ConnectionState().SupportsDatagrams)
-		assert.True(t, conn.ConnectionState().SupportsDatagrams)
+		assert.True(t, conn.ConnectionState().SupportsDatagrams.Local)
+		assert.True(t, conn.ConnectionState().SupportsDatagrams.Remote)
+		assert.True(t, conn.ConnectionState().SupportsStreamResetPartialDelivery.Local)
+		assert.True(t, conn.ConnectionState().SupportsStreamResetPartialDelivery.Remote)
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
 	return cl, conn
+}
+
+func TestRequireStreamCreditRelease(t *testing.T) {
+	// neither connection has stream credit release enabled
+	clientConn, serverConn := newConnPairWithServerConfig(t, newUDPConnLocalhost(t), newUDPConnLocalhost(t), &quic.Config{
+		EnableDatagrams:                  true,
+		EnableStreamResetPartialDelivery: true,
+	})
+
+	s := Server{H3: &http3.Server{TLSConfig: TLSConf}}
+	require.ErrorContains(t, s.ServeQUICConn(serverConn), "stream credit release required")
+
+	tr := &Transport{}
+	defer tr.Close()
+	_, err := tr.NewClientConn(clientConn)
+	require.ErrorContains(t, err, "stream credit release required")
 }
 
 func TestServerRejectsQUICConnAfterClose(t *testing.T) {
@@ -184,6 +201,7 @@ func TestCloseWithErrorTruncatesSendMessage(t *testing.T) {
 	require.Equal(t, http.StatusOK, rsp.StatusCode)
 
 	sess := newSession(context.Background(), 42, clientConn, reqStr, "", sessionFlowControl{})
+	go sess.writeToConnectStream()
 	require.NoError(t, sess.CloseWithError(42, strings.Repeat("a", maxCloseCapsuleErrorMsgLen+500)))
 
 	select {
@@ -304,6 +322,7 @@ func TestSessionSendsQueuedCapsules(t *testing.T) {
 	clientStr, err := clientConn.OpenStreamSync(ctx)
 	require.NoError(t, err)
 	sess := newSession(context.Background(), 42, clientConn, quicHTTP3Stream{clientStr}, "", sessionFlowControl{})
+	go sess.writeToConnectStream()
 	sess.queueCapsule(streamsBlockedBidiCapsule{MaximumStreams: 42})
 	sess.queueCapsule(streamsBlockedUniCapsule{MaximumStreams: 1337})
 
@@ -318,6 +337,35 @@ func TestSessionSendsQueuedCapsules(t *testing.T) {
 	c, err = parseNextCapsule(parser)
 	require.NoError(t, err)
 	require.Equal(t, streamsBlockedUniCapsule{MaximumStreams: 1337}, c)
+}
+
+func TestSessionSendsCloseCapsuleAfterReaderExited(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
+	defer cancel()
+	clientConn, serverConn := newConnPair(t, newUDPConnLocalhost(t), newUDPConnLocalhost(t))
+
+	clientStr, err := clientConn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	sess := newSession(context.Background(), 42, clientConn, quicHTTP3Stream{clientStr}, "", sessionFlowControl{})
+	closeCapsule := closeSessionCapsule{ErrorCode: 1337, Message: "foobar"}
+	require.True(t, sess.closeWithError(closeCapsule.ToSessionError(), &closeCapsule))
+	// make the reader exit
+	require.NoError(t, clientStr.SetReadDeadline(time.Now()))
+	select {
+	case <-sess.Context().Done():
+	case <-ctx.Done():
+		t.Fatal("timeout")
+	}
+	// consume the wakeup, so the writer only sees the canceled context
+	<-sess.capsuleQueueUpdated
+	go sess.writeToConnectStream()
+
+	serverStr, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, serverStr.SetReadDeadline(time.Now().Add(scaleDuration(time.Second))))
+	data, err := io.ReadAll(serverStr)
+	require.NoError(t, err)
+	require.Equal(t, closeCapsule.Append(nil), data)
 }
 
 func TestSessionClosesWhenOutgoingCapsuleQueueFull(t *testing.T) {
@@ -363,6 +411,7 @@ func TestSessionClosesWhenOutgoingCapsuleQueueFull(t *testing.T) {
 		"",
 		sessionFlowControl{},
 	)
+	go sess.writeToConnectStream()
 	for range maxQueuedOutgoingCapsules {
 		sess.queueCapsule(streamsBlockedBidiCapsule{})
 	}
@@ -426,6 +475,7 @@ func TestCloseWithErrorDropsQueuedCapsulesWhenConnectStreamBlocked(t *testing.T)
 		"",
 		sessionFlowControl{},
 	)
+	go sess.writeToConnectStream()
 	sess.queueCapsule(streamsBlockedBidiCapsule{})
 
 	done := make(chan error, 1)
@@ -437,4 +487,61 @@ func TestCloseWithErrorDropsQueuedCapsulesWhenConnectStreamBlocked(t *testing.T)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
+}
+
+func TestSessionGoneStreamsKeepStreamCredit(t *testing.T) {
+	const maxStreams = 5
+	clientConn, serverConn := newConnPairWithServerConfig(t, newUDPConnLocalhost(t), newUDPConnLocalhost(t), &quic.Config{
+		MaxIncomingUniStreams:            maxStreams,
+		EnableDatagrams:                  true,
+		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	connectStr, err := serverConn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	sess := newSession(context.Background(), 0, serverConn, quicHTTP3Stream{connectStr}, "", sessionFlowControl{})
+	strs := make(chan *ReceiveStream, maxStreams)
+	go func() {
+		for {
+			qstr, err := serverConn.AcceptUniStream(context.Background())
+			if err != nil {
+				return
+			}
+			sess.addIncomingUniStream(qstr, 0)
+			str, err := sess.AcceptUniStream(context.Background())
+			if err != nil {
+				return
+			}
+			strs <- str
+			go func() { _, _ = str.Read([]byte{0}) }()
+		}
+	}()
+
+	for range maxStreams {
+		str, err := clientConn.OpenUniStreamSync(ctx)
+		require.NoError(t, err)
+		str.CancelWrite(WTSessionGoneErrorCode)
+	}
+	for range maxStreams {
+		str := <-strs
+		require.Eventually(t, func() bool {
+			str.deadlineMu.Lock()
+			defer str.deadlineMu.Unlock()
+			return str.deadlineNotifyCh != nil // Read is waiting for the session to be closed
+		}, scaleDuration(time.Second), time.Millisecond)
+	}
+
+	// The streams have completed on the QUIC layer, but we're still holding on to them.
+	shortCtx, shortCancel := context.WithTimeout(ctx, scaleDuration(200*time.Millisecond))
+	defer shortCancel()
+	_, err = clientConn.OpenUniStreamSync(shortCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// closing the session releases the stream credit
+	sess.closeWithError(assert.AnError, nil)
+	_, err = clientConn.OpenUniStreamSync(ctx)
+	require.NoError(t, err)
 }

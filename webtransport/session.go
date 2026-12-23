@@ -22,6 +22,7 @@ type http3Stream interface {
 	CancelRead(quic.StreamErrorCode)
 	CancelWrite(quic.StreamErrorCode)
 	SetWriteDeadline(time.Time) error
+	TryWriteAll([]byte) error
 }
 
 var (
@@ -70,6 +71,8 @@ const (
 	closeSessionTimeout       = 10 * time.Millisecond
 )
 
+// newSession creates a session and starts reading capsules.
+// Capsules are only sent once writeToConnectStream runs.
 func newSession(
 	ctx context.Context,
 	sessionID sessionID,
@@ -122,13 +125,11 @@ func newSession(
 		c.queueCapsule,
 	)
 
+	// Cancelling ctx when the reader exits is enough:
+	// whenever the writer exits, the read side was canceled as well.
 	go func() {
 		defer ctxCancel()
 		c.readFromConnectStream()
-	}()
-	go func() {
-		defer ctxCancel()
-		c.writeToConnectStream()
 	}()
 	return c
 }
@@ -185,13 +186,14 @@ func (s *Session) closeWithFlowControlError(err error) {
 	}, nil)
 }
 
+// writeToConnectStream sends capsules.
 func (s *Session) writeToConnectStream() {
 	// This goroutine owns all writes to the CONNECT stream.
 	// WT_CLOSE_SESSION is sent from here so it doesn't race with capsule writes.
 	for {
 		select {
 		case <-s.ctx.Done():
-			return
+			// The reader might have exited before this goroutine picked up the close capsule.
 		case <-s.capsuleQueueUpdated:
 		}
 
@@ -234,6 +236,9 @@ func (s *Session) writeToConnectStream() {
 			}
 			s.capsuleQueueMx.Unlock()
 		}
+		if s.ctx.Err() != nil {
+			return
+		}
 	}
 }
 
@@ -272,7 +277,7 @@ func (s *Session) addIncomingStream(qstr *quic.Stream, streamHeaderLen uint64) {
 		s.incomingDataFC,
 		s.queueCapsule,
 		s.closeWithFlowControlError,
-		func() { s.incomingStreams.RemoveStream(id) },
+		func() { s.incomingStreams.RemoveStream(id); qstr.ReleaseStreamCredit() },
 		int64(streamHeaderLen),
 	)
 	if err := s.incomingStreams.AddStream(id, str); err != nil {
@@ -287,7 +292,7 @@ func (s *Session) addIncomingUniStream(qstr *quic.ReceiveStream, streamHeaderLen
 	str := newReceiveStream(
 		qstr,
 		int64(streamHeaderLen),
-		func() { s.incomingUniStreams.RemoveStream(id) },
+		func() { s.incomingUniStreams.RemoveStream(id); qstr.ReleaseStreamCredit() },
 		s.incomingDataFC,
 		s.closeWithFlowControlError,
 	)
@@ -387,11 +392,7 @@ func (s *Session) CloseWithError(code SessionErrorCode, msg string) error {
 }
 
 func closeSessionStream(str http3Stream, closeCapsule closeSessionCapsule) error {
-	// Optimistically send the WT_CLOSE_SESSION Capsule:
-	// If we're flow-control limited, we don't want to wait for the receiver to issue new flow control credits.
-	// There's no idiomatic way to do a non-blocking write in Go, so we set a short deadline.
-	str.SetWriteDeadline(time.Now().Add(closeSessionTimeout))
-	if _, err := str.Write(closeCapsule.Append(nil)); err != nil {
+	if err := str.TryWriteAll(closeCapsule.Append(nil)); err != nil {
 		str.CancelWrite(WTSessionGoneErrorCode)
 	}
 
@@ -415,6 +416,13 @@ func (s *Session) closeWithError(closeErr error, closeCapsule *closeSessionCapsu
 		return false
 	}
 	s.closeErr = closeErr
+	// Set the close capsule before releasing closeMx:
+	// The reader cancels the context after calling closeWithError,
+	// and the writer then needs to find the close capsule.
+	s.capsuleQueueMx.Lock()
+	s.capsuleQueue = nil
+	s.pendingCloseCapsule = closeCapsule
+	s.capsuleQueueMx.Unlock()
 	s.closeMx.Unlock()
 
 	s.outgoingStreams.CloseSession(closeErr)
@@ -423,11 +431,6 @@ func (s *Session) closeWithError(closeErr error, closeCapsule *closeSessionCapsu
 	s.incomingUniStreams.CloseSession(closeErr)
 
 	if closeCapsule != nil {
-		s.capsuleQueueMx.Lock()
-		s.capsuleQueue = nil
-		s.pendingCloseCapsule = closeCapsule
-		s.capsuleQueueMx.Unlock()
-
 		s.str.SetWriteDeadline(time.Now().Add(closeSessionTimeout))
 		select {
 		case s.capsuleQueueUpdated <- struct{}{}:
@@ -436,17 +439,10 @@ func (s *Session) closeWithError(closeErr error, closeCapsule *closeSessionCapsu
 		return true
 	}
 
-	s.capsuleQueueMx.Lock()
-	s.capsuleQueue = nil
-	s.pendingCloseCapsule = nil
-	s.capsuleQueueMx.Unlock()
-
 	code := WTSessionGoneErrorCode
-	var h3Err *http3.Error
-	var strErr *quic.StreamError
-	if errors.As(closeErr, &h3Err) {
+	if h3Err, ok := errors.AsType[*http3.Error](closeErr); ok {
 		code = quic.StreamErrorCode(h3Err.ErrorCode)
-	} else if errors.As(closeErr, &strErr) {
+	} else if strErr, ok := errors.AsType[*quic.StreamError](closeErr); ok {
 		code = strErr.ErrorCode
 	}
 	s.str.CancelRead(code)

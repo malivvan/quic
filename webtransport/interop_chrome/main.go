@@ -12,14 +12,13 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"github.com/malivvan/http"
+	"github.com/malivvan/tls"
 	"io"
 	"log"
 	"math/big"
 	"strings"
 	"time"
-
-	"github.com/malivvan/http"
-	"github.com/malivvan/tls"
 
 	"github.com/malivvan/quic/http3"
 
