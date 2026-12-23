@@ -8,7 +8,7 @@ import (
 
 // This file contains preset FingerprintConfigs that mimic the QUIC transport parameter
 // fingerprints of well-known browsers, combined with the corresponding uTLS ClientHello
-// presets from github.com/malivvan/tls.
+// presets from crypto/tls.
 //
 // The transport parameter values and orders are approximations based on publicly captured
 // traffic of the respective browser versions. Browser fingerprints change between versions,

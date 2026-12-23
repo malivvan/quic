@@ -5,8 +5,7 @@ package quic
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_send_conn_test.go github.com/malivvan/quic SendConn"
 type SendConn = sendConn
 
-//go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_raw_conn_test.go github.com/malivvan/quic RawConn"
-type RawConn = rawConn
+//go:generate sh -c "go tool mockgen -typed -package quic -self_package github.com/malivvan/quic -mock_names Conn=MockRawConn -destination mock_raw_conn_test.go github.com/malivvan/quic/internal/udp Conn"
 
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_sender_test.go github.com/malivvan/quic Sender"
 type Sender = sender
@@ -35,13 +34,8 @@ type Unpacker = unpacker
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_packer_test.go github.com/malivvan/quic Packer"
 type Packer = packer
 
-//go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_mtu_discoverer_test.go github.com/malivvan/quic MTUDiscoverer"
-type MTUDiscoverer = mtuDiscoverer
-
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_conn_runner_test.go github.com/malivvan/quic ConnRunner"
 type ConnRunner = connRunner
 
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/malivvan/quic -destination mock_packet_handler_test.go github.com/malivvan/quic PacketHandler"
 type PacketHandler = packetHandler
-
-//go:generate sh -c "go tool mockgen -typed -package quic -self_package github.com/malivvan/quic -self_package github.com/malivvan/quic -destination mock_packetconn_test.go net PacketConn"

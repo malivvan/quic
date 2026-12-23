@@ -170,7 +170,7 @@ func parseClientHelloFingerprint(ch []byte) (cipherSuites, supportedVersions, ex
 // It is client-side only; it is ignored by the server.
 //
 // A FingerprintConfig can be combined with the tls.Config's uTLS support
-// (github.com/malivvan/tls.ClientHelloID) to also mimic the TLS-level ClientHello.
+// (crypto/tls.ClientHelloID) to also mimic the TLS-level ClientHello.
 type FingerprintConfig struct {
 	// ClientHelloID selects the uTLS ClientHello preset used to mimic the TLS fingerprint
 	// of a specific client (e.g. tls.HelloChrome_133). The zero value disables TLS fingerprint

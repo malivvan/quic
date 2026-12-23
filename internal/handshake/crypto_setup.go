@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/malivvan/tls"
 	"net"
 	"slices"
 	"strings"
 	"sync/atomic"
-	"time"
 
-	"github.com/malivvan/tls"
-
+	"github.com/malivvan/quic/internal/monotime"
 	"github.com/malivvan/quic/internal/protocol"
 	"github.com/malivvan/quic/internal/qerr"
 	"github.com/malivvan/quic/internal/utils"
@@ -66,10 +65,10 @@ type cryptoSetup struct {
 
 	perspective protocol.Perspective
 
-	handshakeCompleteTime time.Time
-
 	zeroRTTOpener LongHeaderOpener // only set for the server
 	zeroRTTSealer LongHeaderSealer // only set for the client
+	// set when the server receives its first 1-RTT packet while holding 0-RTT keys
+	first1RTTPacketTime monotime.Time
 
 	initialOpener LongHeaderOpener
 	initialSealer LongHeaderSealer
@@ -82,6 +81,10 @@ type cryptoSetup struct {
 	aead          *updatableAEAD
 	has1RTTSealer bool
 	has1RTTOpener bool
+
+	// clientTransportParameters is the pre-marshaled transport parameters for the client,
+	// using the fingerprint ordering configuration. It is nil for the server.
+	clientTransportParameters []byte
 
 	// clientHello stores the raw ClientHello bytes for TLS fingerprinting
 	clientHello []byte
@@ -138,6 +141,7 @@ func NewCryptoSetupClient(
 	// When a uTLS ClientHelloID is used, the transport parameters are additionally injected
 	// into the ClientHello's quic_transport_parameters extension (see newUQUICClientConn).
 	tpBytes := cs.ourParams.MarshalWithConfig(protocol.PerspectiveClient, transportParameterOrder, extraTransportParameters)
+	cs.clientTransportParameters = tpBytes
 	if clientHelloID.Client == "" && clientHelloID.Version == "" {
 		// No uTLS preset: use the standard QUICConn.
 		cs.conn = tls.QUICClient(&tls.QUICConfig{
@@ -206,7 +210,7 @@ func newCryptoSetup(
 	return &cryptoSetup{
 		initialSealer:  initialSealer,
 		initialOpener:  initialOpener,
-		aead:           newUpdatableAEAD(rttStats, qlogger, logger, version),
+		aead:           newUpdatableAEAD(rttStats, qlogger, logger, perspective, version),
 		events:         make([]Event, 0, 16),
 		ourParams:      tp,
 		rttStats:       rttStats,
@@ -308,12 +312,15 @@ func (h *cryptoSetup) handleEvent(ev tls.QUICEvent) (err error) {
 		h.setReadKey(ev.Level, ev.Suite, ev.Data)
 		return nil
 	case tls.QUICSetWriteSecret:
-		h.setWriteKey(ev.Level, ev.Suite, ev.Data)
-		return nil
+		return h.setWriteKey(ev.Level, ev.Suite, ev.Data)
 	case tls.QUICTransportParameters:
 		return h.handleTransportParameters(ev.Data)
 	case tls.QUICTransportParametersRequired:
-		h.conn.SetTransportParameters(h.ourParams.Marshal(h.perspective))
+		tp := h.clientTransportParameters
+		if tp == nil {
+			tp = h.ourParams.Marshal(h.perspective)
+		}
+		h.conn.SetTransportParameters(tp)
 		return nil
 	case tls.QUICRejectedEarlyData:
 		h.rejected0RTT()
@@ -358,8 +365,8 @@ func (h *cryptoSetup) handleEvent(ev tls.QUICEvent) (err error) {
 			ev.SessionState.EarlyData = allowEarlyData
 		}
 		return nil
-	case quicErrorEvent:
-		return extractQUICEventError(ev)
+	case tls.QUICErrorEvent:
+		return ev.Err
 	default:
 		// Unknown events should be ignored.
 		// crypto/tls will ensure that this is safe to do.
@@ -438,6 +445,7 @@ func decodeDataFromSessionState(b []byte, earlyData bool) (*wire.TransportParame
 
 func (h *cryptoSetup) getDataForSessionTicket() []byte {
 	return (&sessionTicket{
+		Version:    h.version,
 		Parameters: h.ourParams,
 	}).Marshal()
 }
@@ -451,10 +459,11 @@ func (h *cryptoSetup) GetSessionTicket() ([]byte, error) {
 		Extra:     [][]byte{addSessionStateExtraPrefix(h.getDataForSessionTicket())},
 	}); err != nil {
 		// Session tickets might be disabled by tls.Config.SessionTicketsDisabled.
-		// We can't check h.tlsConfig here, since the actual config might have been obtained from
+		// We can't check h.tlsConf here, since the actual config might have been obtained from
 		// the GetConfigForClient callback.
 		// See https://github.com/golang/go/issues/62032.
-		// This error assertion can be removed once we drop support for Go 1.25.
+		// This error assertion can be removed once malivvan/tls returns a suitable error or
+		// session ticket keys are available when disabled.
 		if strings.Contains(err.Error(), "session ticket keys unavailable") {
 			return nil, nil
 		}
@@ -494,6 +503,11 @@ func (h *cryptoSetup) handleSessionTicket(data []byte, using0RTT bool) (allowEar
 	if !using0RTT {
 		return false
 	}
+	// Session tickets are specific to the QUIC version of the connection that issued them.
+	if t.Version != h.version {
+		h.logger.Debugf("Session ticket was issued for %s. Rejecting 0-RTT.", t.Version)
+		return false
+	}
 	valid := h.ourParams.ValidFor0RTT(t.Parameters)
 	if !valid {
 		h.logger.Debugf("Transport parameters changed. Rejecting 0-RTT.")
@@ -515,14 +529,19 @@ func (h *cryptoSetup) rejected0RTT() {
 
 	if had0RTTKeys {
 		h.events = append(h.events, Event{Kind: EventDiscard0RTTKeys})
+		if h.qlogger != nil {
+			h.qlogger.RecordEvent(qlog.KeyDiscarded{KeyType: qlog.KeyTypeClient0RTT})
+		}
 	}
 }
 
 func (h *cryptoSetup) setReadKey(el tls.QUICEncryptionLevel, suiteID uint16, trafficSecret []byte) {
 	suite := getCipherSuite(suiteID)
+	var ev EventKind
 	//nolint:exhaustive // The TLS stack doesn't export Initial keys.
 	switch el {
 	case tls.QUICEncryptionLevelEarly:
+		ev = EventReceived0RTTReadKeys
 		if h.perspective == protocol.PerspectiveClient {
 			panic("Received 0-RTT read key for the client")
 		}
@@ -535,6 +554,7 @@ func (h *cryptoSetup) setReadKey(el tls.QUICEncryptionLevel, suiteID uint16, tra
 			h.logger.Debugf("Installed 0-RTT Read keys (using %s)", tls.CipherSuiteName(suite.ID))
 		}
 	case tls.QUICEncryptionLevelHandshake:
+		ev = EventReceivedHandshakeReadKeys
 		h.handshakeOpener = newLongHeaderOpener(
 			createAEAD(suite, trafficSecret, h.version),
 			newHeaderProtector(suite, trafficSecret, true, h.version),
@@ -543,6 +563,7 @@ func (h *cryptoSetup) setReadKey(el tls.QUICEncryptionLevel, suiteID uint16, tra
 			h.logger.Debugf("Installed Handshake Read keys (using %s)", tls.CipherSuiteName(suite.ID))
 		}
 	case tls.QUICEncryptionLevelApplication:
+		ev = EventReceived1RTTReadKeys
 		h.aead.SetReadKey(suite, trafficSecret)
 		h.has1RTTOpener = true
 		if h.logger.Debug() {
@@ -551,7 +572,7 @@ func (h *cryptoSetup) setReadKey(el tls.QUICEncryptionLevel, suiteID uint16, tra
 	default:
 		panic("unexpected read encryption level")
 	}
-	h.events = append(h.events, Event{Kind: EventReceivedReadKeys})
+	h.events = append(h.events, Event{Kind: ev})
 	if h.qlogger != nil {
 		h.qlogger.RecordEvent(qlog.KeyUpdated{
 			Trigger: qlog.KeyUpdateTLS,
@@ -560,7 +581,7 @@ func (h *cryptoSetup) setReadKey(el tls.QUICEncryptionLevel, suiteID uint16, tra
 	}
 }
 
-func (h *cryptoSetup) setWriteKey(el tls.QUICEncryptionLevel, suiteID uint16, trafficSecret []byte) {
+func (h *cryptoSetup) setWriteKey(el tls.QUICEncryptionLevel, suiteID uint16, trafficSecret []byte) error {
 	suite := getCipherSuite(suiteID)
 	//nolint:exhaustive // The TLS stack doesn't export Initial keys.
 	switch el {
@@ -582,7 +603,7 @@ func (h *cryptoSetup) setWriteKey(el tls.QUICEncryptionLevel, suiteID uint16, tr
 			})
 		}
 		// don't set used0RTT here. 0-RTT might still get rejected.
-		return
+		return nil
 	case tls.QUICEncryptionLevelHandshake:
 		h.handshakeSealer = newLongHeaderSealer(
 			createAEAD(suite, trafficSecret, h.version),
@@ -599,6 +620,13 @@ func (h *cryptoSetup) setWriteKey(el tls.QUICEncryptionLevel, suiteID uint16, tr
 		}
 		if h.zeroRTTSealer != nil {
 			// Once we receive handshake keys, we know that 0-RTT was not rejected.
+			// The server must not reduce any of the limits it used for 0-RTT.
+			if !h.peerParams.ValidForUpdate(h.zeroRTTParameters) {
+				return &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: "server sent reduced limits after accepting 0-RTT data",
+				}
+			}
 			h.used0RTT.Store(true)
 			h.zeroRTTSealer = nil
 			h.logger.Debugf("Dropping 0-RTT keys.")
@@ -615,6 +643,7 @@ func (h *cryptoSetup) setWriteKey(el tls.QUICEncryptionLevel, suiteID uint16, tr
 			KeyType: encLevelToKeyType(protocol.FromTLSEncryptionLevel(el), h.perspective),
 		})
 	}
+	return nil
 }
 
 // writeRecord is called when TLS writes data
@@ -646,7 +675,6 @@ func (h *cryptoSetup) DiscardInitialKeys() {
 }
 
 func (h *cryptoSetup) handshakeComplete() {
-	h.handshakeCompleteTime = time.Now()
 	h.events = append(h.events, Event{Kind: EventHandshakeComplete})
 }
 
@@ -707,6 +735,7 @@ func (h *cryptoSetup) GetInitialOpener() (LongHeaderOpener, error) {
 }
 
 func (h *cryptoSetup) Get0RTTOpener() (LongHeaderOpener, error) {
+	h.maybeDrop0RTTKeys()
 	if h.zeroRTTOpener == nil {
 		if h.initialOpener != nil {
 			return nil, ErrKeysNotYetAvailable
@@ -729,18 +758,30 @@ func (h *cryptoSetup) GetHandshakeOpener() (LongHeaderOpener, error) {
 }
 
 func (h *cryptoSetup) Get1RTTOpener() (ShortHeaderOpener, error) {
-	if h.zeroRTTOpener != nil && time.Since(h.handshakeCompleteTime) > 3*h.rttStats.PTO(true) {
-		h.zeroRTTOpener = nil
-		h.logger.Debugf("Dropping 0-RTT keys.")
-		if h.qlogger != nil {
-			h.qlogger.RecordEvent(qlog.KeyDiscarded{KeyType: qlog.KeyTypeClient0RTT})
-		}
-	}
-
 	if !h.has1RTTOpener {
 		return nil, ErrKeysNotYetAvailable
 	}
+	if h.zeroRTTOpener != nil && h.first1RTTPacketTime.IsZero() {
+		h.first1RTTPacketTime = monotime.Now()
+	}
+	h.maybeDrop0RTTKeys()
 	return h.aead, nil
+}
+
+// After receiving a 1-RTT packet, servers MUST discard 0-RTT keys within a short time.
+// The RECOMMENDED time period is three times the PTO.
+func (h *cryptoSetup) maybeDrop0RTTKeys() {
+	if h.zeroRTTOpener == nil || h.first1RTTPacketTime.IsZero() {
+		return
+	}
+	if monotime.Since(h.first1RTTPacketTime) <= 3*h.rttStats.PTO(true) {
+		return
+	}
+	h.zeroRTTOpener = nil
+	h.logger.Debugf("Dropping 0-RTT keys.")
+	if h.qlogger != nil {
+		h.qlogger.RecordEvent(qlog.KeyDiscarded{KeyType: qlog.KeyTypeClient0RTT})
+	}
 }
 
 // accumulateClientHello accumulates ClientHello data that may arrive in fragments
@@ -789,8 +830,11 @@ func (h *cryptoSetup) ConnectionState() ConnectionState {
 }
 
 func wrapError(err error) error {
-	if alertErr := tls.AlertError(0); errors.As(err, &alertErr) {
+	if alertErr, ok := errors.AsType[tls.AlertError](err); ok {
 		return qerr.NewLocalCryptoError(uint8(alertErr), err)
+	}
+	if transportErr, ok := errors.AsType[*qerr.TransportError](err); ok {
+		return transportErr
 	}
 	return &qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()}
 }

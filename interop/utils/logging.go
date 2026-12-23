@@ -10,9 +10,7 @@ import (
 	"strings"
 
 	"github.com/malivvan/quic"
-	h3qlog "github.com/malivvan/quic/http3/qlog"
 	"github.com/malivvan/quic/internal/utils"
-	"github.com/malivvan/quic/qlog"
 	"github.com/malivvan/quic/qlogwriter"
 )
 
@@ -51,7 +49,6 @@ func NewQLOGConnectionTracer(_ context.Context, isClient bool, connID quic.Conne
 		utils.NewBufferedWriteCloser(bufio.NewWriter(f), f),
 		isClient,
 		connID,
-		[]string{qlog.EventSchema, h3qlog.EventSchema},
 	)
 	go fileSeq.Run()
 	return fileSeq

@@ -37,7 +37,7 @@ func extractClientHelloFromInitial(data []byte, hdr *wire.Header) []byte {
 		return nil
 	}
 	extHdrLen := extHdr.ParsedLen()
-	extHdr.PacketNumber = opener.DecodePacketNumber(extHdr.PacketNumber, extHdr.PacketNumberLen)
+	extHdr.PacketNumber = protocol.DecodePacketNumber(extHdr.PacketNumberLen, 0, extHdr.PacketNumber)
 	decrypted, err := opener.Open(buf[extHdrLen:extHdrLen], buf[extHdrLen:], extHdr.PacketNumber, buf[:extHdrLen])
 	if err != nil {
 		return nil

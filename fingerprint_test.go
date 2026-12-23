@@ -114,7 +114,7 @@ func TestFingerprintConfigApplyToParams(t *testing.T) {
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal: 10,
 		InitialMaxData:                20,
-		MaxAckDelay:                   protocol.MaxAckDelayInclGranularity,
+		MaxAckDelay:                   protocol.DefaultMaxAckDelay + protocol.TimerGranularity,
 		MaxUDPPayloadSize:             protocol.MaxPacketBufferSize,
 		AckDelayExponent:              protocol.AckDelayExponent,
 		MaxDatagramFrameSize:          protocol.InvalidByteCount,
@@ -251,8 +251,9 @@ func TestFingerprintClientServer(t *testing.T) {
 	require.NotEmpty(t, fp.TransportParameters)
 
 	// The client's transport parameters must have been marshaled in the order
-	// prescribed by the Chrome fingerprint preset (FingerprintChrome133).
-	chromeOrder := FingerprintChrome133().TransportParameterOrder
+	// prescribed by the Chrome fingerprint preset (FingerprintChrome133),
+	// followed by any remaining set parameters (version_information, 0x11).
+	chromeOrder := append(append([]uint64{}, FingerprintChrome133().TransportParameterOrder...), 0x11)
 	require.Equal(t, chromeOrder, fp.TransportParameterIDs)
 
 	// Client-side state must expose the server's transport parameters as well.
