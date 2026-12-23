@@ -7,6 +7,8 @@ fork of [github.com/quic-go/quic-go](https://github.com/quic-go/quic-go) and [gi
 - `./webtransport` github.com/quic-go/webtransport-go v0.14.0 (with the fork's fingerprinting / browser-mimicry changes re-applied on top)
 - `./webtransport/httpsfv` github.com/dunglas/httpsfv v1.1.2
 
+> requires Go 1.27 or newer; uses github.com/malivvan/http v1.1.1 and github.com/malivvan/tls v1.1.0
+
  > changes from github.com/pagpeter/quic-go v0.0.0-20260120153640-0de4e3b8377b are ported
 
 ## Features

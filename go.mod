@@ -1,10 +1,10 @@
 module github.com/malivvan/quic
 
-go 1.26.5
+go 1.27
 
 require (
-	github.com/malivvan/http v1.0.0
-	github.com/malivvan/tls v1.0.0
+	github.com/malivvan/http v1.1.1
+	github.com/malivvan/tls v1.1.0
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/mock v0.6.0
@@ -16,8 +16,8 @@ require (
 
 require (
 	github.com/andybalholm/brotli v1.2.2 // indirect
-	github.com/cloudflare/circl v1.6.5 // indirect
-	github.com/klauspost/compress v1.19.2 // indirect
+	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )

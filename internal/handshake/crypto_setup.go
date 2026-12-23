@@ -7,7 +7,6 @@ import (
 	"github.com/malivvan/tls"
 	"net"
 	"slices"
-	"strings"
 	"sync/atomic"
 
 	"github.com/malivvan/quic/internal/monotime"
@@ -458,15 +457,6 @@ func (h *cryptoSetup) GetSessionTicket() ([]byte, error) {
 		EarlyData: h.allow0RTT,
 		Extra:     [][]byte{addSessionStateExtraPrefix(h.getDataForSessionTicket())},
 	}); err != nil {
-		// Session tickets might be disabled by tls.Config.SessionTicketsDisabled.
-		// We can't check h.tlsConf here, since the actual config might have been obtained from
-		// the GetConfigForClient callback.
-		// See https://github.com/golang/go/issues/62032.
-		// This error assertion can be removed once malivvan/tls returns a suitable error or
-		// session ticket keys are available when disabled.
-		if strings.Contains(err.Error(), "session ticket keys unavailable") {
-			return nil, nil
-		}
 		return nil, err
 	}
 	// If session tickets are disabled, NextEvent will immediately return QUICNoEvent,
